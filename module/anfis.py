@@ -102,7 +102,8 @@ class ANFIS(nn.Module):
     def _calc_activations_batch(self, X_batch):
         batch_size = X_batch.size(0)
         n_rules = len(self.rules)
-        X_exp = X_batch.unsqueeze(1).expand(batch_size, n_rules, len(self.factor_names))  
+        X_exp = X_batch.unsqueeze(1).expand(batch_size, n_rules, len(self.factor_names)) 
+        device = X_batch.device 
         rule_terms = torch.tensor([[rule.conditions[f] for f in self.factor_names] 
                                    for rule in self.rules], device=device)
         rule_terms_exp = rule_terms.unsqueeze(0).expand(batch_size, n_rules, len(self.factor_names))
@@ -113,8 +114,10 @@ class ANFIS(nn.Module):
         return activations
 
     def _calc_z_batch(self, X_batch):
-        X_poly = self._expand_features(X_batch, self.poly_degree)
+        device = X_batch.device
+        X_poly = self._expand_features(X_batch, self.poly_degree).to(device)
         coeffs_matrix = torch.stack([r.coeffs * r.frozen_mask for r in self.rules], dim=0)
+        coeffs_matrix = coeffs_matrix.to(device)
         c0 = coeffs_matrix[:, 0]
         cf = coeffs_matrix[:, 1:]
         activations = self._calc_activations_batch(X_batch)
@@ -224,7 +227,8 @@ class ANFIS(nn.Module):
     def save_model(self, filepath: str):
         data = {
             'rules': [
-                {'conditions': r.conditions, 'coeffs': r.coeffs.detach().cpu()}
+                {'conditions': r.conditions, 'coeffs': r.coeffs.detach().cpu(),
+                 'frozen_mask': r.frozen_mask.detach().cpu()}
                 for r in self.rules
             ],
             'factor_names': self.factor_names,
@@ -248,7 +252,9 @@ class ANFIS(nn.Module):
         for r_data in data['rules']:
             r = BetaNode(r_data['conditions'], poly_degree=self.poly_degree)
             r.coeffs = nn.Parameter(r_data['coeffs'].to(device))
-            r.frozen_mask = torch.ones_like(r.coeffs, device=device)
+            mask = r_data.get('frozen_mask')
+            # файли, збережені до появи маски, завантажуються без редукції (маска з одиниць)
+            r.frozen_mask = mask.to(device) if mask is not None else torch.ones_like(r.coeffs, device=device)
             self.rules.append(r)
 
         print(f"Model loaded from {filepath}")
@@ -258,12 +264,10 @@ class ANFIS(nn.Module):
         for r in self.rules:
             for i, f in enumerate(["bias"] + self.feature_names):
                 if i == 0:
-                    continue  # пропускаем bias
+                    continue
                 if r.frozen_mask[i].item() != 0:
-                    # сохраняем терм, который реально использовался
                     factor_terms[f.split("^")[0].split("*")[0]].add(r.conditions.get(f.split("*")[0], None))
 
-        # удалить None и преобразовать в словари
         final_terms = {}
         for f, vals in factor_terms.items():
             vals = {v: v for v in vals if v is not None}
@@ -273,4 +277,48 @@ class ANFIS(nn.Module):
                 final_terms[f] = {}
 
         return final_terms
+    
+    def adaptive_retrain(self, X_new, y_new, lr=0.001, epochs=5, batch_size=64, threshold_pct=0.5):
+        optimizer = optim.Adam(self.parameters(), lr=lr) 
+        criterion = nn.MSELoss()
+        self.train()
+        
+        n_samples = X_new.size(0)
+        for ep in range(epochs):
+            perm = torch.randperm(n_samples)
+            epoch_loss_sum = 0.0  # Сумма потерь за всю эпоху
+            
+            for i in range(0, n_samples, batch_size):
+                indices = perm[i : i + batch_size]
+                batch_x = X_new[indices]
+                batch_y = y_new[indices]
+                
+                with torch.no_grad():
+                    acts = self._calc_activations_batch(batch_x)
+                    max_acts, _ = acts.max(dim=1, keepdim=True)
+                    active_mask = (acts >= (max_acts * threshold_pct)).any(dim=0)
+
+                optimizer.zero_grad()
+                y_pred = self.predict_batch(batch_x)
+                loss = criterion(y_pred, batch_y)
+                loss.backward()
+
+                torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=1.0)
+
+                for r_idx, rule in enumerate(self.rules):
+                    if not active_mask[r_idx]:
+                        if rule.coeffs.grad is not None:
+                            rule.coeffs.grad.zero_()
+                    elif hasattr(rule, 'frozen_mask'):
+                        rule.coeffs.grad *= rule.frozen_mask
+                
+                optimizer.step()
+                epoch_loss_sum += loss.item() * batch_x.size(0)
+            
+            # Расчет среднего MSE для текущей эпохи
+            avg_mse = epoch_loss_sum / n_samples
+            
+            # Вывод лога (на первой, каждой 5-й и последней эпохе)
+            if (ep + 1) % 5 == 0 or ep == 0 or (ep + 1) == epochs:
+                print(f"Epoch {ep+1}/{epochs} | MSE: {avg_mse:.6f}")
 

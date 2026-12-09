@@ -1,6 +1,7 @@
 import itertools
 import csv
 import pandas as pd
+import random
 from pathlib import Path
 
 class MamdaniRuleBaseGenerator:
@@ -30,13 +31,22 @@ class MamdaniRuleBaseGenerator:
         "VH": 0.8 #0.6 - 1 , 0.8
     }
 
+    DEFAULT_SPREAD = {
+    "VL": 0.05,
+    "L": 0.07,
+    "M": 0.08,
+    "H": 0.07,
+    "VH": 0.05
+    }
+
     DEFAULT_RISK_REDUCING = {"x4", "x5", "x6"}
 
-    def __init__(self, terms=None, weights=None, risk_reducing=None, risk_range=None):
+    def __init__(self, terms=None, weights=None, risk_reducing=None, risk_range=None, spread=None):
         self.terms = terms if terms is not None else self.DEFAULT_TERMS
         self.weights = weights if weights is not None else self.DEFAULT_WEIGHTS
         self.risk_reducing = risk_reducing if risk_reducing is not None else self.DEFAULT_RISK_REDUCING
         self.risk_range = risk_range if risk_range is not None else self.DEFAULT_RISK_RANGE
+        self.spread = spread if spread is not None else self.DEFAULT_SPREAD
         self.factor_names = list(self.terms.keys())
         self.rules = []
 
@@ -44,6 +54,21 @@ class MamdaniRuleBaseGenerator:
         ranges = risk_range if risk_range is not None else self.risk_range
         closest_term = min(ranges.items(), key=lambda x: abs(r_index - x[1]))
         return closest_term[0]
+    
+    def sample_term_value(self, factor, term):
+        center = self.terms[factor][term]
+        s = self.spread.get(term, 0.06)
+        v = random.uniform(center - s, center + s)
+        return max(0.0, min(1.0, v))
+    
+    def sample_noise_sigma(self):
+        r = random.random()
+        if r < 0.6:
+            return random.uniform(0.015, 0.025)   # low
+        elif r < 0.9:
+            return random.uniform(0.035, 0.05)    # medium
+        else:
+            return random.uniform(0.07, 0.1)      # high
 
     def generate_rules(self):
         term_lists = [list(self.terms[f].keys()) for f in self.factor_names]
@@ -117,4 +142,51 @@ class MamdaniRuleBaseGenerator:
         merged["match"] = merged["R_auto"] == merged["R_expert"]
 
         return merged
+        
+    def generate_observations(self, n_samples=1000):
+        data = []
+        term_lists = {f: list(self.terms[f].keys()) for f in self.factor_names}
+        
+        # --- "ИСТИННАЯ РЕАЛЬНОСТЬ" (Отличается от экспертных DEFAULT_WEIGHTS) ---
+        # Мы специально меняем значимость факторов, чтобы модель ANFIS была "неправа" в начале
+        REALITY_WEIGHTS = {
+            "x1": 0.050, # Почти не важен (был 0.154)
+            "x2": 0.400, # Стал супер-важным (был 0.225)
+            "x3": 0.100, # Потерял значимость (был 0.354)
+            "x4": 0.250, # Стал критическим (был 0.043)
+            "x5": 0.050, 
+            "x6": 0.150, 
+        }
 
+        for _ in range(n_samples):
+            numeric_values = {}
+            for f in self.factor_names:
+                term = random.choice(term_lists[f])
+                numeric_values[f] = round(self.sample_term_value(f, term), 3)
+
+            # 1. Считаем риск на основе REALITY_WEIGHTS (а не дефолтных)
+            r_index = 0.0
+            for f in self.factor_names:
+                v = numeric_values[f]
+                val_for_calc = (1.0 - v) if f in self.risk_reducing else v
+                r_index += REALITY_WEIGHTS[f] * val_for_calc
+
+            # 2. Добавляем системное смещение (bias)
+            # Допустим, в этой сети риск всегда на 0.05 выше из-за внешних угроз
+            r_index += 0.05
+
+            # 3. Эффект синергии (нелинейность, которую эксперт не учел)
+            if numeric_values["x1"] > 0.7 and numeric_values["x3"] > 0.7:
+                r_index += 0.1 
+
+            # 4. Минимальный шум
+            r_index += random.normalvariate(0, 0.005)
+            
+            r_index = round(max(0.0, min(1.0, r_index)), 4)
+            r_term = self.classify_risk(r_index)
+
+            data.append({**numeric_values, "R_index": r_index, "R": r_term})
+            
+        return pd.DataFrame(data)
+    
+    
