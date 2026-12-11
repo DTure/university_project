@@ -2,14 +2,14 @@ import pandas as pd
 import numpy as np
 from typing import Dict, List, Tuple
 
-class FuzzyReteNode:
+class ReteNode:
     def __init__(self):
-        self.output_nodes: List['FuzzyReteNode'] = []
+        self.output_nodes: List['ReteNode'] = []
 
-    def connect(self, node: 'FuzzyReteNode'):
+    def connect(self, node: 'ReteNode'):
         self.output_nodes.append(node)
 
-class AlphaNode(FuzzyReteNode):
+class AlphaNode(ReteNode):
     def __init__(self, factor: str, term: str):
         super().__init__()
         self.factor = factor
@@ -20,7 +20,7 @@ class AlphaNode(FuzzyReteNode):
             for node in self.output_nodes:
                 node.activate(self.factor, True)
 
-class BetaNode(FuzzyReteNode):
+class BetaNode(ReteNode):
     def __init__(self, conditions: Dict[str, str], R: str, R_index: float):
         super().__init__()
         self.conditions = conditions
@@ -72,10 +72,30 @@ class ReteNetwork:
                     self.alpha_nodes[key] = AlphaNode(factor, term)
                 self.alpha_nodes[key].connect(beta_node)
 
+        # alpha memory: the set of beta nodes connected to each alpha node
+        self.alpha_memory = {key: frozenset(alpha.output_nodes) for key, alpha in self.alpha_nodes.items()}
+        self.beta_order = {id(beta): i for i, beta in enumerate(self.beta_nodes)}
+        self._fired: List[BetaNode] = []
+
     def run_fact(self, fact: Dict[str,str]) -> List[str]:
         self.output_node.reset()
-        for beta in self.beta_nodes:
+        for beta in self._fired:
             beta.reset()
-        for (factor, term), alpha in self.alpha_nodes.items():
-            alpha.activate(fact)
+        # alpha network: alpha nodes whose condition "factor = term" matches the fact
+        memories = [self.alpha_memory.get((factor, term)) for factor, term in fact.items()]
+        if not memories or any(m is None for m in memories):
+            self._fired = []
+            return self.output_node.activated_rules
+        # beta join: intersection of alpha memories, starting from the smallest one
+        memories.sort(key=len)
+        matched = set(memories[0])
+        for memory in memories[1:]:
+            matched &= memory
+            if not matched:
+                break
+        self._fired = sorted(matched, key=lambda b: self.beta_order[id(b)])
+        for beta in self._fired:
+            beta.matched_conditions = {k: True for k in beta.conditions}
+            for node in beta.output_nodes:
+                node.activate(beta.R)
         return self.output_node.activated_rules
